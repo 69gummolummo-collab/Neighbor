@@ -1,0 +1,41 @@
+package com.sf3.companion
+import android.content.Context
+import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.*
+import kotlinx.serialization.*
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.MessageDigest
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import java.util.zip.ZipInputStream
+
+val Context.store by preferencesDataStore("sf3")
+object K { val ROM = stringPreferencesKey("rom"); val SHA = stringPreferencesKey("sha"); val TAB = intPreferencesKey("tab")
+ val LOOK = stringPreferencesKey("look"); val SWAP = booleanPreferencesKey("swap"); val NOTES = stringPreferencesKey("notes"); val ROUTES = stringPreferencesKey("routes")
+ val OPT = stringPreferencesKey("opts") }
+@Serializable data class Move(val n: String, val type: String, val s: Int, val a: Int, val r: Int, val ob: Int, val aa: Boolean = false)
+@Serializable data class Parry(val n: String, val hits: List<Int>)
+@Serializable data class Fighter(val id: String, val name: String, val moves: List<Move>, val parry: List<Parry>)
+@Serializable data class FrameDb(val characters: List<Fighter>)
+fun loadFrames(c: Context) = Json { ignoreUnknownKeys = true }.decodeFromString<FrameDb>(c.assets.open("frames.json").bufferedReader().readText()).characters
+val ROMSETS = setOf("sfiii3.zip", "sfiii3n.zip", "sfiii3nr1.zip", "sfiii3.7z", "sfiii3n.7z", "sfiii3nr1.7z")
+sealed class ImportResult { data class Ok(val name: String, val sha: String) : ImportResult(); data class Err(val msg: String) : ImportResult() }
+fun importRom(c: Context, uri: android.net.Uri): ImportResult {
+ val raw = c.contentResolver.query(uri, null, null, null, null)?.use { if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow("_display_name")) else null }
+  ?: return ImportResult.Err("Cannot read filename")
+ // Downloads are often renamed ("sfiii3n (1).zip"); detect the romset from the name and normalise it.
+ val lower = raw.lowercase()
+ val ext = if (lower.endsWith(".7z")) "7z" else if (lower.endsWith(".zip")) "zip" else null
+ val base = when { "sfiii3nr1" in lower -> "sfiii3nr1"; "sfiii3n" in lower -> "sfiii3n"; "sfiii3" in lower -> "sfiii3"; else -> null }
+ if (ext == null || base == null) return ImportResult.Err("Unrecognised file \"$raw\". Pick sfiii3, sfiii3n or sfiii3nr1 (.zip or .7z).")
+ val name = "$base.$ext"
+ val dir = File(c.filesDir, "roms").apply { mkdirs() }; val out = File(dir, name.lowercase())
+ val md = MessageDigest.getInstance("SHA-256")
+ c.contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { o -> val b = ByteArray(65536); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n); o.write(b, 0, n) } } }
+ val valid = runCatching { if (name.endsWith("zip", true)) ZipInputStream(out.inputStream()).use { it.nextEntry != null } else SevenZFile(out).use { it.nextEntry != null } }.getOrDefault(false)
+ if (!valid) { out.delete(); return ImportResult.Err("Archive is empty or corrupt") }
+ File(c.filesDir, "system/fbneo").mkdirs()
+ return ImportResult.Ok(out.name, md.digest().joinToString("") { "%02x".format(it) })
+}
+fun verifySha(f: File): String { val md = MessageDigest.getInstance("SHA-256"); f.inputStream().use { i -> val b = ByteArray(65536); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n) } }; return md.digest().joinToString("") { "%02x".format(it) } }
