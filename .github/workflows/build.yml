@@ -1,41 +1,62 @@
-package com.sf3.companion
-import android.content.Context
-import androidx.datastore.preferences.core.*
-import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.*
-import kotlinx.serialization.*
-import kotlinx.serialization.json.Json
-import java.io.File
-import java.security.MessageDigest
-import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import java.util.zip.ZipInputStream
+name: Build APK
 
-val Context.store by preferencesDataStore("sf3")
-object K { val ROM = stringPreferencesKey("rom"); val SHA = stringPreferencesKey("sha"); val TAB = intPreferencesKey("tab")
- val LOOK = stringPreferencesKey("look"); val SWAP = booleanPreferencesKey("swap"); val NOTES = stringPreferencesKey("notes"); val ROUTES = stringPreferencesKey("routes")
- val OPT = stringPreferencesKey("opts") }
-@Serializable data class Move(val n: String, val type: String, val s: Int, val a: Int, val r: Int, val ob: Int, val aa: Boolean = false)
-@Serializable data class Parry(val n: String, val hits: List<Int>)
-@Serializable data class Fighter(val id: String, val name: String, val moves: List<Move>, val parry: List<Parry>)
-@Serializable data class FrameDb(val characters: List<Fighter>)
-fun loadFrames(c: Context) = Json { ignoreUnknownKeys = true }.decodeFromString<FrameDb>(c.assets.open("frames.json").bufferedReader().readText()).characters
-val ROMSETS = setOf("sfiii3.zip", "sfiii3n.zip", "sfiii3nr1.zip", "sfiii3.7z", "sfiii3n.7z", "sfiii3nr1.7z")
-sealed class ImportResult { data class Ok(val name: String, val sha: String) : ImportResult(); data class Err(val msg: String) : ImportResult() }
-fun importRom(c: Context, uri: android.net.Uri): ImportResult {
- val raw = c.contentResolver.query(uri, null, null, null, null)?.use { if (it.moveToFirst()) it.getString(it.getColumnIndexOrThrow("_display_name")) else null }
-  ?: return ImportResult.Err("Cannot read filename")
- // Downloads are often renamed ("sfiii3n (1).zip"); detect the romset from the name and normalise it.
- val lower = raw.lowercase()
- val ext = if (lower.endsWith(".7z")) "7z" else if (lower.endsWith(".zip")) "zip" else null
- val base = when { "sfiii3nr1" in lower -> "sfiii3nr1"; "sfiii3n" in lower -> "sfiii3n"; "sfiii3" in lower -> "sfiii3"; else -> null }
- if (ext == null || base == null) return ImportResult.Err("Unrecognised file \"$raw\". Pick sfiii3, sfiii3n or sfiii3nr1 (.zip or .7z).")
- val name = "$base.$ext"
- val dir = File(c.filesDir, "roms").apply { mkdirs() }; val out = File(dir, name.lowercase())
- val md = MessageDigest.getInstance("SHA-256")
- c.contentResolver.openInputStream(uri)!!.use { i -> out.outputStream().use { o -> val b = ByteArray(65536); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n); o.write(b, 0, n) } } }
- val valid = runCatching { if (name.endsWith("zip", true)) ZipInputStream(out.inputStream()).use { it.nextEntry != null } else SevenZFile(out).use { it.nextEntry != null } }.getOrDefault(false)
- if (!valid) { out.delete(); return ImportResult.Err("Archive is empty or corrupt") }
- File(c.filesDir, "system/fbneo").mkdirs()
- return ImportResult.Ok(out.name, md.digest().joinToString("") { "%02x".format(it) })
-}
-fun verifySha(f: File): String { val md = MessageDigest.getInstance("SHA-256"); f.inputStream().use { i -> val b = ByteArray(65536); while (true) { val n = i.read(b); if (n < 0) break; md.update(b, 0, n) } }; return md.digest().joinToString("") { "%02x".format(it) } }
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find project
+        run: |
+          echo "--- files in repo ---"
+          find . -not -path './.git/*' -type f | head -50
+          find . -name '*.zip' -not -path './.git/*' -exec unzip -qo {} \;
+          F=$(find . -name settings.gradle.kts -not -path './.git/*' | head -1)
+          if [ -z "$F" ]; then
+            echo "ERROR: no project found. The project zip is not in the repo."
+            exit 1
+          fi
+          echo "Found: $F"
+          echo "PROJECT_DIR=$(dirname "$F")" >> "$GITHUB_ENV"
+
+      - name: Prepare project (gradle.properties + FBNeo core)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          # AndroidX flag is required by the Compose dependencies
+          grep -qs 'android.useAndroidX' gradle.properties || cat >> gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          PROPS
+          # The app dlopen()s this core at runtime, so it must be inside the APK
+          dest=app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$dest"
+          curl -fL --retry 3 -o core.zip \
+            https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/fbneo_libretro_android.so.zip
+          unzip -o core.zip -d core_tmp
+          mv core_tmp/fbneo_libretro_android.so "$dest/libfbneo_libretro_android.so"
+          ls -l "$dest"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+        working-directory: ${{ env.PROJECT_DIR }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SF3-Companion-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
